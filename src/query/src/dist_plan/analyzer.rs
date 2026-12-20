@@ -21,11 +21,16 @@ use datafusion::config::{ConfigExtension, ExtensionOptions};
 use datafusion::datasource::DefaultTableSource;
 use datafusion::error::Result as DfResult;
 use datafusion_common::config::ConfigOptions;
-use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRewriter};
+use datafusion_common::tree_node::{
+    Transformed, TreeNode, TreeNodeContainer, TreeNodeRecursion, TreeNodeRewriter,
+};
 use datafusion_common::{Column, DFSchema, ScalarValue};
 use datafusion_expr::expr::{Exists, InSubquery};
+use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::utils::expr_to_columns;
-use datafusion_expr::{Distinct, Expr, LogicalPlan, LogicalPlanBuilder, Subquery, ident};
+use datafusion_expr::{
+    Distinct, Expr, LogicalPlan, LogicalPlanBuilder, Projection, Subquery, ident,
+};
 use datafusion_optimizer::analyzer::AnalyzerRule;
 use datafusion_optimizer::decorrelate_lateral_join::DecorrelateLateralJoin;
 use datafusion_optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
@@ -169,8 +174,15 @@ impl AnalyzerRule for DistPlannerAnalyzer {
         // DataFusion's PushDownFilter to put side-local predicates into scans.
         // Keep this narrow: rules like PushDownLimit, OptimizeProjections, and
         // DISTINCT rewrites can change global distributed-planning boundaries.
-        let plan = match pre_merge_scan_optimizer().optimize(plan, &optimizer_context(), |_, _| {})
-        {
+        let plan = match plan
+            .transform_down_with_subqueries(&Self::project_reused_distinct_on_subqueries)
+            .and_then(|transformed| {
+                pre_merge_scan_optimizer().optimize(
+                    transformed.data,
+                    &optimizer_context(),
+                    |_, _| {},
+                )
+            }) {
             Ok(plan) => plan,
             Err(err) => {
                 let Some(fallback_plan) = fallback_plan else {
@@ -280,8 +292,13 @@ impl DistPlannerAnalyzer {
     fn inspect_plan_with_subquery(plan: LogicalPlan) -> DfResult<Transformed<LogicalPlan>> {
         // Workaround for https://github.com/GreptimeTeam/greptimedb/issues/5469 and https://github.com/GreptimeTeam/greptimedb/issues/5799
         // FIXME(yingwen): Remove the `Limit` plan once we update DataFusion.
-        if let LogicalPlan::Limit(_) | LogicalPlan::Distinct(_) = &plan {
+        if let LogicalPlan::Limit(_) | LogicalPlan::Distinct(Distinct::All(_)) = &plan {
             return Ok(Transformed::no(plan));
+        }
+
+        // with_new_exprs rejects DISTINCT ON with sort expressions.
+        if matches!(&plan, LogicalPlan::Distinct(Distinct::On(_))) {
+            return plan.map_expressions(|expr| expr.transform(Self::transform_subquery));
         }
 
         let exprs = plan
@@ -297,6 +314,91 @@ impl DistPlannerAnalyzer {
         } else {
             Ok(Transformed::no(plan))
         }
+    }
+
+    // Alias expansion can repeat an uncorrelated scalar subquery across ON, SELECT, and
+    // ORDER BY, and ReplaceDistinctWithAggregate copies ORDER BY into every first_value
+    // aggregate (one per select_expr). Project repeated scalar subqueries, and ORDER BY
+    // scalar subqueries when multiple select_exprs would duplicate them, once on the input
+    // before decorrelation assigns distinct aliases and before MergeScans receive producer
+    // IDs. Like ScalarSubqueryToJoin, this evaluates hoisted subqueries eagerly on the input.
+    fn project_reused_distinct_on_subqueries(
+        plan: LogicalPlan,
+    ) -> DfResult<Transformed<LogicalPlan>> {
+        let LogicalPlan::Distinct(Distinct::On(mut on)) = plan else {
+            return Ok(Transformed::no(plan));
+        };
+
+        let ordering_is_reused = on.select_expr.len() > 1;
+        let mut hoisted = Vec::new();
+        {
+            let mut seen = HashSet::new();
+            for (expr, always_hoist) in on
+                .on_expr
+                .iter()
+                .chain(&on.select_expr)
+                .map(|expr| (expr, false))
+                .chain(
+                    on.sort_expr
+                        .iter()
+                        .flatten()
+                        .map(|sort| (&sort.expr, ordering_is_reused)),
+                )
+            {
+                expr.apply(|node| {
+                    if let Expr::ScalarSubquery(sq) = node
+                        && sq.outer_ref_columns.is_empty()
+                    {
+                        let repeated = !seen.insert(node);
+                        if (repeated || always_hoist) && !hoisted.contains(node) {
+                            hoisted.push(node.clone());
+                        }
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })?;
+            }
+        }
+        if hoisted.is_empty() {
+            return Ok(Transformed::no(LogicalPlan::Distinct(Distinct::On(on))));
+        }
+
+        let schema = on.input.schema();
+        let aliases = (1..)
+            .map(|i| format!("__distinct_on_{i}"))
+            .filter(|name| !schema.has_column_with_unqualified_name(name));
+        let shared: Vec<(Expr, String)> = hoisted.into_iter().zip(aliases).collect();
+        let projection = schema
+            .columns()
+            .into_iter()
+            .map(Expr::Column)
+            .chain(shared.iter().map(|(expr, name)| expr.clone().alias(name)))
+            .collect();
+        on.input = Arc::new(LogicalPlan::Projection(Projection::try_new(
+            projection, on.input,
+        )?));
+
+        let rewrite = |expr: Expr| {
+            expr.transform(|expr| {
+                if !matches!(expr, Expr::ScalarSubquery(_)) {
+                    return Ok(Transformed::no(expr));
+                }
+                match shared.iter().find(|(sq, _)| sq == &expr) {
+                    Some((_, name)) => Ok(Transformed::yes(ident(name))),
+                    None => Ok(Transformed::no(expr)),
+                }
+            })
+        };
+        on.on_expr = on.on_expr.map_elements(rewrite)?.data;
+        on.sort_expr = on.sort_expr.map_elements(rewrite)?.data;
+        let names = NamePreserver::new_for_projection();
+        on.select_expr = on
+            .select_expr
+            .map_elements(|expr| {
+                let name = names.save(&expr);
+                Ok(rewrite(expr)?.update_data(|expr| name.restore(expr)))
+            })?
+            .data;
+        Ok(Transformed::yes(LogicalPlan::Distinct(Distinct::On(on))))
     }
 
     fn transform_subquery(expr: Expr) -> DfResult<Transformed<Expr>> {

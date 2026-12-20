@@ -70,4 +70,24 @@ EXPLAIN ANALYZE SELECT DISTINCT a FROM test ORDER BY a;
 -- SQLNESS REPLACE \\?"(dyn_filters|time_range|file_summary|max_part_range)\\?":.* "$1":REDACTED
 EXPLAIN ANALYZE SELECT DISTINCT a, b FROM test ORDER BY a;
 
+-- Give the partitions different maxima and make the latest value distinct from both.
+INSERT INTO test VALUES (100, 23, 5), (100, 20, 6);
+
+SELECT DISTINCT a, (SELECT MAX(b) FROM test) AS max_b FROM test ORDER BY a;
+
+SELECT DISTINCT ON (a) a, b, (SELECT MAX(b) FROM test) AS max_b
+FROM test ORDER BY a, max_b DESC, t DESC;
+
+SELECT DISTINCT ON (a) a, b,
+    b + (SELECT MAX(b) FROM test WHERE a IN (SELECT a FROM test)) AS score
+FROM test ORDER BY a, score DESC, t DESC;
+
+-- Subtracting a reverses the order of the groups.
+SELECT DISTINCT ON (k) a, b,
+    (SELECT MAX(b) FROM test WHERE a IN (SELECT a FROM test)) - a AS k
+FROM test ORDER BY k DESC, t DESC;
+
+SELECT DISTINCT ON (a) a, b, (SELECT b FROM test ORDER BY t DESC LIMIT 1) AS latest_b
+FROM test ORDER BY a DESC, t DESC;
+
 DROP TABLE test;

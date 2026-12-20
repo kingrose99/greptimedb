@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use crate::promql::native_compile::{compile, statement_grid};
 use arrow::datatypes::{DataType, IntervalDayTime, TimeUnit};
+use arrow::util::pretty::pretty_format_batches;
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, MITO_ENGINE};
 use common_error::ext::BoxedError;
 use common_function::aggrs::aggr_wrapper::{StateMergeHelper, StateWrapper};
@@ -30,14 +31,14 @@ use datafusion::execution::SessionState;
 use datafusion::functions_aggregate::expr_fn::avg;
 use datafusion::functions_aggregate::min_max::{max, min};
 use datafusion::functions_nested::expr_fn::make_array;
-use datafusion::prelude::SessionContext;
+use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{Column, ExprSchema, JoinType, ScalarValue, TableReference};
 use datafusion_expr::expr::{Exists, NullTreatment, ScalarFunction};
 use datafusion_expr::utils::split_conjunction;
 use datafusion_expr::{
-    AggregateUDF, Expr, ExprSchemable as _, Extension, LogicalPlanBuilder, Operator, Subquery,
-    binary_expr, col, lit,
+    AggregateUDF, DistinctOn, Expr, ExprSchemable as _, Extension, LogicalPlanBuilder, Operator,
+    Subquery, binary_expr, col, lit,
 };
 use datafusion_functions::datetime::date_bin;
 use datafusion_functions::datetime::expr_fn::now;
@@ -2605,6 +2606,340 @@ fn distinct_outer_projection_preserves_global_keys() {
             "{result}"
         );
     }
+}
+
+#[tokio::test]
+async fn distinct_on_scalar_subqueries_get_their_own_merge_scan() -> DfResult<()> {
+    for sql in [
+        "SELECT DISTINCT ON (pk1) pk1, (SELECT number FROM t LIMIT 1) AS n
+         FROM t ORDER BY pk1 ASC NULLS FIRST, number DESC NULLS LAST",
+        "SELECT DISTINCT ON (pk1) pk1, (SELECT MAX(number) FROM t) AS n FROM t ORDER BY pk1",
+        "SELECT DISTINCT ON (pk1) pk1, (SELECT number FROM t LIMIT 1) AS n FROM t",
+        "SELECT DISTINCT ON (number + (SELECT MAX(number) FROM t)) pk1, number
+         FROM t ORDER BY number + (SELECT MAX(number) FROM t) DESC NULLS LAST, pk1",
+        "SELECT DISTINCT ON (pk1) pk1, (SELECT MAX(number) FROM t) AS n
+         FROM t ORDER BY pk1, n DESC NULLS LAST",
+        "SELECT DISTINCT ON (pk1) pk1, (SELECT MAX(number) FROM t)
+         FROM t ORDER BY pk1, (SELECT MAX(number) FROM t)",
+        "SELECT DISTINCT ON (pk1) pk1, __distinct_on_1, (SELECT MAX(number) FROM t) AS n
+         FROM (SELECT pk1, number AS __distinct_on_1 FROM t) s
+         ORDER BY pk1, n, __distinct_on_1",
+    ] {
+        check_distinct_on_scans(sql, 2).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn distinct_on_shares_select_alias_without_order_by() -> DfResult<()> {
+    let distinct = check_distinct_on_scans(
+        "SELECT DISTINCT ON (k) pk1 || (SELECT MAX(pk2) FROM t) AS k, number FROM t",
+        2,
+    )
+    .await?;
+    assert_eq!(
+        distinct.on_expr[0],
+        distinct.select_expr[0].clone().unalias()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn distinct_on_shares_key_before_decorrelation() -> DfResult<()> {
+    let distinct = check_distinct_on_scans(
+        "SELECT DISTINCT ON (k)
+            pk1 || (SELECT MAX(pk2) FROM t WHERE pk1 IN (SELECT pk1 FROM t)) AS k, number
+         FROM t ORDER BY k, number DESC",
+        3,
+    )
+    .await?;
+    let order = distinct.sort_expr.unwrap();
+    assert_eq!(distinct.on_expr[0], order[0].expr);
+    assert_eq!(
+        distinct.on_expr[0],
+        distinct.select_expr[0].clone().unalias()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn distinct_on_shares_order_by_alias_before_decorrelation() -> DfResult<()> {
+    let distinct = check_distinct_on_scans(
+        "SELECT DISTINCT ON (pk1) pk1,
+            (SELECT MAX(number) FROM t WHERE pk1 IN (SELECT pk1 FROM t)) AS n
+         FROM t ORDER BY pk1, n DESC",
+        3,
+    )
+    .await?;
+    let order = distinct.sort_expr.unwrap();
+    assert_eq!(order[1].expr, distinct.select_expr[1].clone().unalias());
+    Ok(())
+}
+
+#[tokio::test]
+async fn distinct_on_single_select_order_by_subquery_skips_extra_projection() -> DfResult<()> {
+    let distinct = check_distinct_on_scans(
+        "SELECT DISTINCT ON (pk1) pk1
+         FROM t ORDER BY pk1, number + (SELECT MAX(number) FROM t) DESC NULLS LAST",
+        2,
+    )
+    .await?;
+    assert!(
+        !distinct
+            .input
+            .schema()
+            .fields()
+            .iter()
+            .any(|field| field.name().starts_with("__distinct_on_")),
+        "Unexpected synthetic projection for single-output ORDER BY subquery: {}",
+        distinct.input
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn distinct_on_single_select_empty_order_by_subquery_executes() -> DfResult<()> {
+    let expected = ["+----+", "| a  |", "+----+", "| 10 |", "| 20 |", "+----+"].join("\n");
+    for sql in [
+        "SELECT DISTINCT ON (a) a
+         FROM (VALUES (10), (20)) t(a)
+         ORDER BY a, (SELECT 1 WHERE FALSE) NULLS LAST",
+        "SELECT DISTINCT ON (a) a
+         FROM (VALUES (10), (20)) t(a)
+         ORDER BY a, (SELECT b FROM (VALUES (1), (2)) s(b) WHERE b = 9)",
+    ] {
+        let batches = execute_with_dist_analyzer(sql, true).await?;
+        assert_eq!(
+            expected,
+            pretty_format_batches(&batches).unwrap().to_string(),
+            "{sql}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn distinct_on_multi_row_order_by_subquery_is_rejected() {
+    let sql = "SELECT DISTINCT ON (a) v
+               FROM (VALUES (10, 9), (10, 8), (20, 7)) t(a, v)
+               ORDER BY a, v * (SELECT b FROM (VALUES (-1), (2)) s(b))";
+
+    let err = execute_with_dist_analyzer(sql, true)
+        .await
+        .expect_err("Expected multi-row scalar subquery error with default optimizer config");
+    assert!(
+        err.to_string()
+            .contains("Scalar subquery returned more than one row"),
+        "Unexpected error: {err}"
+    );
+
+    let err = execute_with_dist_analyzer(sql, false).await.expect_err(
+        "Expected multi-row scalar subquery to be rejected when physical scalar subquery is disabled",
+    );
+    assert!(
+        !err.to_string().is_empty(),
+        "Expected non-empty error when physical scalar subquery is disabled"
+    );
+}
+
+#[tokio::test]
+async fn distinct_on_independent_scalar_subqueries_preserve_values() -> DfResult<()> {
+    let sql = "SELECT DISTINCT ON (a) a,
+                   (SELECT MAX(v) FROM (VALUES (10), (30)) s(v)) AS hi,
+                   (SELECT MIN(v) FROM (VALUES (10), (30)) s(v)) AS lo
+               FROM (VALUES (1), (2)) t(a)
+               ORDER BY a, hi DESC, lo";
+    let batches = execute_with_dist_analyzer(sql, true).await?;
+    let expected = [
+        "+---+----+----+",
+        "| a | hi | lo |",
+        "+---+----+----+",
+        "| 1 | 30 | 10 |",
+        "| 2 | 30 | 10 |",
+        "+---+----+----+",
+    ]
+    .join("\n");
+    assert_eq!(
+        expected,
+        pretty_format_batches(&batches).unwrap().to_string()
+    );
+    Ok(())
+}
+
+async fn execute_with_dist_analyzer(
+    sql: &str,
+    enable_physical_uncorrelated_scalar_subquery: bool,
+) -> DfResult<Vec<arrow::record_batch::RecordBatch>> {
+    let mut config = SessionConfig::new();
+    config
+        .options_mut()
+        .optimizer
+        .enable_physical_uncorrelated_scalar_subquery =
+        enable_physical_uncorrelated_scalar_subquery;
+    let ctx = SessionContext::new_with_config(config);
+    ctx.add_analyzer_rule(Arc::new(DistPlannerAnalyzer::default()));
+    ctx.sql(sql).await?.collect().await
+}
+
+#[tokio::test]
+async fn distinct_on_projects_order_by_only_subquery_once() -> DfResult<()> {
+    let distinct = check_distinct_on_scans(
+        "SELECT DISTINCT ON (pk1) pk1, pk2, number
+         FROM t ORDER BY pk1, number + (SELECT MAX(number) FROM t) DESC NULLS LAST",
+        2,
+    )
+    .await?;
+    let order = distinct.sort_expr.unwrap();
+    assert!(
+        !order[1].expr.contains_scalar_subquery(),
+        "Expected ORDER BY scalar subquery to be projected once: {:?}",
+        order[1]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn distinct_on_single_select_subquery_skips_extra_projection() -> DfResult<()> {
+    let distinct = check_distinct_on_scans(
+        "SELECT DISTINCT ON (pk1) pk1, (SELECT MAX(number) FROM t) AS n FROM t ORDER BY pk1",
+        2,
+    )
+    .await?;
+    assert!(
+        !distinct
+            .input
+            .schema()
+            .fields()
+            .iter()
+            .any(|field| field.name().starts_with("__distinct_on_")),
+        "Unexpected synthetic projection for non-reused SELECT subquery: {}",
+        distinct.input
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn distinct_on_keeps_independent_subqueries_separate() -> DfResult<()> {
+    for sql in [
+        "SELECT DISTINCT ON (pk1) pk1, (SELECT MAX(number) FROM t) AS hi,
+             (SELECT MIN(number) FROM t) AS lo
+         FROM t ORDER BY pk1, hi DESC, lo",
+        "SELECT DISTINCT ON (pk1) pk1, (SELECT MAX(number) FROM t WHERE pk1 = 'a') AS x,
+             (SELECT MAX(number) FROM t WHERE pk1 = 'z') AS y
+         FROM t ORDER BY pk1, y DESC, x",
+        "SELECT DISTINCT ON (pk1) pk1, (SELECT MIN(number) FROM t) AS lo
+         FROM t ORDER BY pk1, number + (SELECT MAX(number) FROM t) DESC",
+        "SELECT DISTINCT ON (t1.pk1) t1.pk1, t2.pk1 AS other_pk,
+             (SELECT MAX(number) FROM t) AS m
+         FROM t t1 JOIN t t2 ON t1.pk1 = t2.pk1
+         ORDER BY t1.pk1, m DESC",
+    ] {
+        check_distinct_on_scans(sql, 3).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn distinct_on_without_subquery_keeps_single_merge_scan() -> DfResult<()> {
+    check_distinct_on_scans(
+        "SELECT DISTINCT ON (pk1) pk1, number AS n FROM t ORDER BY pk1, ts DESC",
+        1,
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn distinct_all_with_scalar_subquery_keeps_both_merge_scans() -> DfResult<()> {
+    let (before, distributed) = check_distributed_scans(
+        "SELECT DISTINCT pk1, (SELECT number FROM t LIMIT 1) AS n FROM t ORDER BY pk1",
+        2,
+    )
+    .await?;
+    assert_eq!(distributed.schema(), before.schema());
+    assert!(
+        distributed.exists(|node| Ok(matches!(node, LogicalPlan::Distinct(Distinct::All(_)))))?
+    );
+    Ok(())
+}
+
+async fn check_distributed_scans(
+    sql: &str,
+    expected_scans: usize,
+) -> DfResult<(LogicalPlan, LogicalPlan)> {
+    let ctx = SessionContext::new();
+    let table = TestTable::table_with_name(0, "t".to_string());
+    ctx.register_table("t", Arc::new(DfTableProviderAdapter::new(table)))?;
+    let state = ctx.state();
+    let plan = state.create_logical_plan(sql).await?;
+    let plan = state
+        .analyzer()
+        .execute_and_check(plan, state.config_options(), |_, _| {})?;
+    let distributed = analyzer().analyze(plan.clone(), state.config_options())?;
+
+    let mut ids = Vec::new();
+    collect_merge_scan_remote_dyn_filter_producer_id_list(&distributed, &mut ids);
+    assert_eq!(expected_scans, ids.len(), "{sql}: {ids:?}");
+    assert_eq!(
+        ids.len(),
+        ids.iter().collect::<BTreeSet<_>>().len(),
+        "{sql}: {ids:?}"
+    );
+
+    let optimized = state
+        .optimizer()
+        .optimize(distributed.clone(), &state, |_, _| {})?;
+    let mut optimized_ids = Vec::new();
+    optimized.apply_with_subqueries(|node| {
+        assert!(
+            !matches!(node, LogicalPlan::TableScan(_)),
+            "Unwrapped scan for {sql}:\n{optimized}"
+        );
+        if let LogicalPlan::Extension(ext) = node
+            && let Some(merge_scan) = ext.node.as_any().downcast_ref::<MergeScanLogicalPlan>()
+        {
+            optimized_ids.push(
+                merge_scan
+                    .remote_dyn_filter_producer_id()
+                    .expect("MergeScan remote dynamic filter producer id must be assigned"),
+            );
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert_eq!(
+        expected_scans,
+        optimized_ids.len(),
+        "{sql}: {optimized_ids:?}\n{optimized}"
+    );
+    assert_eq!(
+        optimized_ids.len(),
+        optimized_ids.iter().collect::<BTreeSet<_>>().len(),
+        "{sql}: {optimized_ids:?}\n{optimized}"
+    );
+    Ok((plan, distributed))
+}
+
+async fn check_distinct_on_scans(sql: &str, expected_scans: usize) -> DfResult<DistinctOn> {
+    let (plan, distributed) = check_distributed_scans(sql, expected_scans).await?;
+    let rebuilt = distributed.clone().recompute_schema()?;
+    let (LogicalPlan::Distinct(Distinct::On(before)), LogicalPlan::Distinct(Distinct::On(after))) =
+        (plan, rebuilt)
+    else {
+        panic!("Expected DISTINCT ON before and after distributed planning: {sql}");
+    };
+    assert_eq!(distributed.schema(), &before.schema);
+    assert_eq!(after.schema, before.schema);
+    assert_eq!(before.sort_expr.is_some(), after.sort_expr.is_some());
+    if let (Some(original), Some(sort)) = (&before.sort_expr, &after.sort_expr) {
+        assert_eq!(original.len(), sort.len());
+        for (old, new) in original.iter().zip(sort) {
+            assert_eq!((old.asc, old.nulls_first), (new.asc, new.nulls_first));
+            if !old.expr.contains_scalar_subquery() {
+                assert_eq!(old.expr, new.expr);
+            }
+        }
+    }
+    Ok(after)
 }
 
 #[test]
